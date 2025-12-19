@@ -30,6 +30,10 @@ class IMUDriverNode(Node):
         self.imu_msg = Imu()
         self.imu_msg.header.frame_id = 'imu_link'
 
+        # Serial Connection Reference
+        self.serial_port = None
+        self.running = True
+
         # Start Driver Thread
         self.driver_thread = threading.Thread(target=self.driver_loop)
         self.driver_thread.daemon = True
@@ -53,17 +57,15 @@ class IMUDriverNode(Node):
             self.angular_velocity = [s / 32768.0 * 2000.0 * (math.pi / 180.0) for s in shorts[:3]]
             
         elif packet_type == 0x53:  # Euler Angles
+            self.get_logger().debug("Using Euler Angle Conversion (0x53)")
             self.angle_degree = [s / 32768.0 * 180.0 for s in shorts[:3]]
-            # Fallback orientation calculation if quaternion packet 0x59 is not enabled
             roll, pitch, yaw = map(math.radians, self.angle_degree)
             self.quaternion = self.get_quaternion_from_euler(roll, pitch, yaw)
             self.publish_imu()
 
-        elif packet_type == 0x59: # Native Quaternion (Higher Accuracy)
-            # Protocol: q0, q1, q2, q3 are shorts. q = short / 32768.0
-            # Order is usually [w, x, y, z] for these modules
+        elif packet_type == 0x59: # Native Quaternion
+            self.get_logger().debug("Using Native Hardware Quaternion (0x59)")
             q_raw = [s / 32768.0 for s in shorts]
-            # Map [w, x, y, z] to ROS [x, y, z, w]
             self.quaternion = [q_raw[1], q_raw[2], q_raw[3], q_raw[0]]
             self.publish_imu()
 
@@ -95,19 +97,19 @@ class IMUDriverNode(Node):
 
     def driver_loop(self):
         try:
-            wt_imu = serial.Serial(port=self.port_name, baudrate=self.baud_rate, timeout=0.1)
-            if not wt_imu.is_open:
-                wt_imu.open()
+            self.serial_port = serial.Serial(port=self.port_name, baudrate=self.baud_rate, timeout=0.1)
+            if not self.serial_port.is_open:
+                self.serial_port.open()
             self.get_logger().info(f"Connected to IMU at {self.baud_rate}")
         except Exception as e:
             self.get_logger().error(f"Failed to open serial port: {e}")
             return
 
         read_buf = bytearray()
-        while rclpy.ok():
+        while rclpy.ok() and self.running:
             try:
-                if wt_imu.in_waiting > 0:
-                    read_buf.extend(wt_imu.read(wt_imu.in_waiting))
+                if self.serial_port.in_waiting > 0:
+                    read_buf.extend(self.serial_port.read(self.serial_port.in_waiting))
                     while len(read_buf) >= 11:
                         if read_buf[0] == 0x55:
                             packet = read_buf[:11]
@@ -121,9 +123,18 @@ class IMUDriverNode(Node):
                 else:
                     time.sleep(0.001)
             except Exception as e:
-                self.get_logger().error(f"Error in driver loop: {e}")
+                if self.running:
+                    self.get_logger().error(f"Error in driver loop: {e}")
                 break
-        wt_imu.close()
+        
+        if self.serial_port and self.serial_port.is_open:
+            self.serial_port.close()
+
+    def destroy_node(self):
+        self.running = False
+        if self.driver_thread.is_alive():
+            self.driver_thread.join(timeout=1.0)
+        super().destroy_node()
 
 def main(args=None):
     rclpy.init(args=args)
@@ -133,8 +144,10 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        # Check if context is already shut down to avoid RCLError
+        if rclpy.ok():
+            node.destroy_node()
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
